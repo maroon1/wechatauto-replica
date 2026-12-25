@@ -28,6 +28,7 @@
     python tools/read_messages.py --export chat.json 文件传输助手 --limit 10000
     python tools/read_messages.py --media --out-dir D:\\out 文件传输助手
     python tools/read_messages.py --media --cfg-dword 123456789 文件传输助手
+    python tools/read_messages.py --media --voice-to-wav 文件传输助手
 
 媒体（``--media``）：
 
@@ -39,8 +40,11 @@
           Weixin.exe 进程内存——需在 Windows 上用 extract_keys.py 提取，
           再用 ``--cfg-dword`` 传入；或直接 ``--image-key`` 给 AES key。
     语音  media_*.db 的 VoiceInfo.voice_data 是 SILK **明文**，与密钥无关，
-          直接落盘 .silk；转 WAV 需 silkdec（可选）。注意微信只把播放/接收
-          过的语音写进 VoiceInfo，没落盘的取不到。
+          直接落盘 .silk。SILK 是 Skype/微信的私有编码，系统播放器都不认，
+          要听需转 WAV：加 ``--voice-to-wav``（需 ``pip install pilk``，跨平台；
+          或用仓库内 wechatauto/bin/silkdec.exe，仅 Windows）。**ffmpeg 解不了
+          裸 .silk 流**，别指望它。注意微信只把播放/接收过的语音写进 VoiceInfo，
+          没落盘的取不到。
 
 媒体消息的返回结构（``get_messages()`` 的每个 dict）：
 
@@ -67,12 +71,14 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import hmac
 import json
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import struct
 import sys
@@ -1073,6 +1079,32 @@ class MessageReader:
 IMG_V1_MAGIC = b"\x07\x08\x05\x56\x02\x05"
 IMG_V2_MAGIC = b"\x07\x08\x56\x32\x08\x07"
 IMG_FOOTER_MAX = 32
+# 各图片格式的 (SOI, EOI)：只有「以 SOI 开头」的明文才允许按 EOI 裁页脚。
+# wxgf 是容器格式，不在表里 → 原样返回，绝不能拿 JPEG 的 FFD9 去截它
+# （wxgf 内部任意位置都可能出现 FFD9，一旦误截会丢掉绝大部分数据）。
+IMG_END_MARK = (
+    (b"\xff\xd8", b"\xff\xd9"),                      # JPEG
+    (b"\x89PNG\r\n\x1a\n", b"\x49\x45\x4e\x44\xae\x42\x60\x82"),  # PNG
+)
+
+
+def strip_container_footer(plain: bytes) -> Tuple[bytes, int]:
+    """按图片结束标记裁掉尾部页脚，返回 (明文, 被裁掉的字节数)。
+
+    与 wechatauto/media.py 同源。三条约束缺一不可：
+    - 必须以该格式的 SOI 开头（否则 wxgf 会被误裁）；
+    - 已经以 EOI 结尾就不动；
+    - EOI 之后剩余不得超过 ``_FOOTER_MAX``（页脚不会很长）。
+    """
+    for soi, end in IMG_END_MARK:
+        if not plain.startswith(soi) or len(plain) <= len(end):
+            continue
+        if plain.endswith(end):
+            return plain, 0
+        i = plain.rfind(end)
+        if i > 0 and len(plain) - i - len(end) <= IMG_FOOTER_MAX:
+            return plain[:i + len(end)], len(plain) - i - len(end)
+    return plain, 0
 
 
 def _jpeg_like(pt: bytes) -> bool:
@@ -1092,6 +1124,153 @@ def _jpeg_like(pt: bytes) -> bool:
             return True
         return False
     return pt[:4] in (b"\x89PNG", b"GIF8", b"RIFF", b"wxgf")
+
+
+def _ffmpeg_exe() -> Optional[str]:
+    """定位 ffmpeg：PATH → imageio_ffmpeg（与 media.py 的 _ffmpeg_exe 同源）。"""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _extract_hevc(data: bytes) -> Optional[bytes]:
+    """从 wxgf 容器提取 HEVC Annex-B 裸流（自首个 NALU 起始码起）。"""
+    start = data.find(b"\x00\x00\x00\x01")
+    return data[start:] if start >= 0 else None
+
+
+def _wxgf_to_jpg(data: bytes) -> Optional[bytes]:
+    """用 ffmpeg 把 wxgf 内的 HEVC 裸流转成 jpg；失败返回 None。
+
+    微信 4.x 的聊天图片是 **wxgf 容器**（头 ``wxgf``），不是 JPEG/PNG——解密
+    成功也只能得到它，必须抽出 HEVC 裸流再转码才是通用图片。
+    """
+    exe = _ffmpeg_exe()
+    if exe is None:
+        return None
+    hevc = _extract_hevc(data)
+    if not hevc:
+        return None
+    import subprocess
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in.hevc")
+        dst = os.path.join(td, "out.jpg")
+        with open(src, "wb") as f:
+            f.write(hevc)
+        try:
+            r = subprocess.run(
+                [exe, "-y", "-v", "error", "-i", src, "-frames:v", "1", dst],
+                capture_output=True, timeout=30)
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        try:
+            with open(dst, "rb") as f:
+                out = f.read()
+        except OSError:
+            return None
+        return out if out[:3] == b"\xff\xd8\xff" else None
+
+
+def _find_silkdec() -> Optional[str]:
+    """定位 silkdec：环境变量 → 仓库内 wechatauto/bin/silkdec.exe → PATH。
+
+    与 media.py 的 _find_silkdec 同源；这是 Windows 上的解码路径，
+    macOS/Linux 走 pilk（见 silk_to_wav）。
+    """
+    env = os.environ.get("WECHATAUTO_SILKDEC")
+    if env and os.path.isfile(env):
+        return env
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    bundled = os.path.join(root, "wechatauto", "bin", "silkdec.exe")
+    if os.path.isfile(bundled):
+        return bundled
+    return shutil.which("silkdec") or shutil.which("silkdec.exe")
+
+
+def _strip_silk_header(data: bytes) -> bytes:
+    """去掉微信的 1 字节封装头（``\x02#!SILK_V3`` → ``#!SILK_V3``）。
+
+    微信 VoiceInfo 落盘的 SILK 比 Skype 标准多一个 ``\x02`` 前缀，解码器
+    （pilk / silkdec）都只认标准头。
+    """
+    if data[:1] == b"\x02" and data[1:10] == b"#!SILK_V3":
+        return data[1:]
+    return data
+
+
+def silk_to_wav(silk_path: str, wav_path: Optional[str] = None,
+                rate: int = 24000) -> Optional[str]:
+    """SILK → WAV（16bit 单声道）。成功返回 wav 路径，失败返回 None。
+
+    优先用 pilk（纯 Python 绑定，macOS/Linux/Windows 都能装），不可用时回退
+    仓库自带的 ``silkdec.exe``（仅 Windows）。**ffmpeg 解不了裸 .silk 流**
+    （其 SILK 解码器只用于容器内引用），所以这里必须用专用解码器。
+    """
+    wav_path = wav_path or os.path.splitext(silk_path)[0] + ".wav"
+    data = _strip_silk_header(open(silk_path, "rb").read())
+
+    # ── 路径 1：pilk ──
+    try:
+        import pilk
+        fd, tmp = tempfile.mkstemp(suffix=".silk")
+        os.close(fd)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            pilk.silk_to_wav(tmp, wav_path, rate)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
+            return wav_path
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # ── 路径 2：silkdec.exe（Windows）──
+    exe = _find_silkdec()
+    if not exe:
+        return None
+    import subprocess
+    import wave as _wave
+    fd, pcm_path = tempfile.mkstemp(suffix=".pcm")
+    os.close(fd)
+    fd, tmp = tempfile.mkstemp(suffix=".silk")
+    os.close(fd)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        proc = subprocess.run([exe, tmp, pcm_path, str(rate)],
+                              capture_output=True, timeout=60)
+        if proc.returncode != 0 or not os.path.exists(pcm_path) \
+                or os.path.getsize(pcm_path) == 0:
+            return None
+        with open(pcm_path, "rb") as f:
+            pcm = f.read()
+        with _wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(pcm)
+        return wav_path
+    except Exception:
+        return None
+    finally:
+        for path in (pcm_path, tmp):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 class MediaKeyUnavailable(RuntimeError):
@@ -1114,16 +1293,65 @@ class MediaReader:
     """
 
     def __init__(self, reader: "MessageReader", image_key: Optional[str] = None,
-                 xor_key: Optional[int] = None, cfg_dword: Optional[int] = None):
+                 xor_key: Optional[int] = None, cfg_dword: Optional[int] = None,
+                 image_digest: Optional[str] = None):
         self.reader = reader
         self.db = reader.db
         self._image_key = image_key
         self._xor_key = xor_key
         self._cfg_dword = cfg_dword
+        self._image_digest = image_digest
         self._key_store = os.path.join(self.db.workdir, "image_keys.json")
+        self._probe: Optional[bytes] = None
         self._load_persisted()
 
     # -- 密钥 ---------------------------------------------------------------
+    @property
+    def cfg_dword(self) -> Optional[int]:
+        return self._cfg_dword
+
+    @property
+    def image_digest(self) -> Optional[str]:
+        return self._image_digest
+
+    def probe(self) -> bytes:
+        """取一张真实 V2 图片的首块密文，作为密钥反测试样（与 media.py 同源）。"""
+        if self._probe is not None:
+            return self._probe
+        base = os.path.join(self.db.account_dir, "msg", "attach")
+        for path in glob.glob(os.path.join(base, "*", "*", "Img", "*.dat")):
+            try:
+                with open(path, "rb") as f:
+                    head = f.read(32)
+            except OSError:
+                continue
+            if head[:6] == IMG_V2_MAGIC and len(head) >= 31:
+                self._probe = head[15:31]
+                return self._probe
+        self._probe = b""
+        return self._probe
+
+    def any_dat_path(self) -> Optional[str]:
+        """任意一张本地 .dat 的路径，用于从缩略图尾部反推 XOR key。"""
+        base = os.path.join(self.db.account_dir, "msg", "attach")
+        for path in glob.glob(os.path.join(base, "*", "*", "Img", "*_t.dat")):
+            return path
+        for path in glob.glob(os.path.join(base, "*", "*", "Img", "*.dat")):
+            return path
+        return None
+
+    def validate_key(self, aes_key: str) -> bool:
+        """用真实密文首块验证 AES key：解出来必须是 JPEG/PNG 等合法图片头。"""
+        probe = self.probe()
+        if not probe:
+            return False
+        try:
+            key = aes_key.encode() if len(aes_key) == 16 else bytes.fromhex(aes_key)
+            dec = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+            return _jpeg_like(dec.update(probe) + dec.finalize())
+        except Exception:
+            return False
+
     def _load_persisted(self) -> None:
         try:
             with open(self._key_store, "r", encoding="utf-8") as f:
@@ -1132,12 +1360,17 @@ class MediaReader:
             return
         entry = saved.get(self.db.account)
         if isinstance(entry, dict):
-            if not self._image_key:
-                self._image_key = entry.get("key")
-            if self._xor_key is None:
-                self._xor_key = entry.get("xor")
+            key = entry.get("key")
+            # 缓存 key 也必须过探针校验：存错一次（例如用了错误的 cfgDword 派生）
+            # 就会一直用错下去，且症状是"长度对但图是乱的"，极难察觉。
+            if key and not self._image_key and self.validate_key(key):
+                self._image_key = key
+                xor = entry.get("xor")
+                if isinstance(xor, int) and self._xor_key is None:
+                    self._xor_key = xor
         elif isinstance(entry, str) and not self._image_key:
-            self._image_key = entry
+            if self.validate_key(entry):
+                self._image_key = entry
 
     def persist(self) -> None:
         if not self._image_key:
@@ -1181,9 +1414,22 @@ class MediaReader:
         return None
 
     def resolve_xor_key(self, dat_path: Optional[str] = None) -> int:
-        """单字节 XOR 密钥：显式 → 缓存 → cfgDword → 缩略图尾部 → 0x88。"""
+        """单字节 XOR 密钥：显式 → 缩略图尾部统计 → cfgDword → 0x88。
+
+        与 media.py 的 ``_install_xor_key`` 有一处**有意的顺序差异**：那边 cfgDword
+        优先，因为它来自 ``extract_image_key_seed`` 的可靠单例链；这里的 cfgDword
+        可能是内存扫描撞到的错误候选（实测 ``263150775`` 派生的 AES key 就验证
+        不过），所以先用**纯文件**的缩略图统计，cfgDword 只作回退。
+        """
         if self._xor_key is not None:
             return self._xor_key
+        if dat_path:
+            for cand in (dat_path[:-4] + "_t.dat", dat_path[:-4] + "_h.dat", dat_path):
+                if os.path.exists(cand):
+                    k = self._xor_key_from_thumb(cand)
+                    if k is not None:
+                        self._xor_key = k
+                        return self._xor_key
         if self._cfg_dword:
             self._xor_key = self._cfg_dword & 0xFF
             return self._xor_key
@@ -1249,7 +1495,11 @@ class MediaReader:
             raise MediaKeyUnavailable(
                 "无法获取图片 AES 密钥：请用 --image-key 传入，或从微信进程"
                 "提取 cfgDword 后用 --cfg-dword 派生（见 tools/extract_keys.py）。")
-        aes_blk = (aes_size + 15) // 16 * 16
+        # 与 media.py 的 aligned_aes_block_size 完全一致：aes_size 已是 16 的倍数时
+        # 仍要 +16（PKCS7 补了一整块）。写成 (aes_size+15)//16*16 会少算 16 字节，
+        # 导致 raw 段长度为 0、整段 XOR 数据错位 —— 解出来长度恰好对但内容全乱。
+        aes_blk = (aes_size + (16 - aes_size % 16) if aes_size % 16
+                   else aes_size + 16)
         off = 15
         aes_data = data[off: off + aes_blk]
         off += aes_blk
@@ -1267,10 +1517,8 @@ class MediaReader:
         if not _jpeg_like(out):
             raise MediaKeyUnavailable(
                 "解密结果不是有效图片（密钥不匹配）: %s" % os.path.basename(dat_path))
-        # 裁掉容器页脚：取最后一个 JPEG EOI 之前的本体
-        idx = out.rfind(b"\xff\xd9")
-        if idx > 0:
-            out = out[:idx + 2]
+        # 只对 JPEG/PNG 按结束标记裁页脚；wxgf 原样返回（内部可能含 FFD9）
+        out, _footer = strip_container_footer(out)
         return out
 
     def decrypt_image(self, dat_path: str) -> bytes:
@@ -1319,6 +1567,15 @@ class MediaReader:
                 ext = ".gif"
             elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
                 ext = ".webp"
+            elif data[:4] == b"wxgf":
+                # 微信 4.x 聊天图片是 wxgf 容器（内含 HEVC），必须转码成 JPEG
+                jpg = _wxgf_to_jpg(data)
+                if jpg:
+                    data, ext = jpg, ".jpg"
+                else:
+                    log("图片 %s 是 wxgf 格式，但找不到 ffmpeg 无法转码"
+                        "（安装 ffmpeg 后重试）" % os.path.basename(path))
+                    continue
             stem = "%s_%s_%s" % (user, local_id if local_id is not None else (md5 or "")[:8],
                                  tier)
             out = os.path.join(out_dir or os.path.join(
@@ -1361,8 +1618,12 @@ class MediaReader:
         return {"ok": False, "size": 0, "reason": "audio_not_downloaded"}
 
     def save_voice(self, user: str, local_id: int,
-                   out_dir: Optional[str] = None) -> Optional[str]:
-        """导出该条语音为 .silk（SILK 明文，无需密钥）。"""
+                   out_dir: Optional[str] = None, to_wav: bool = False) -> Optional[str]:
+        """导出该条语音：默认 .silk（SILK 明文，无需密钥）；``to_wav=True`` 时转 WAV。
+
+        转换需要解码器：pilk（推荐，跨平台）或仓库内 ``silkdec.exe``（仅 Windows）。
+        解码器不可用时**保留 .silk 并返回它**，不会静默丢文件。
+        """
         row = self.reader.get_message_row(user, local_id, local_type=34)
         if not row or not row.get("server_id"):
             return None
@@ -1385,6 +1646,11 @@ class MediaReader:
                 os.makedirs(os.path.dirname(out), exist_ok=True)
                 with open(out, "wb") as f:
                     f.write(v[0])
+                if to_wav:
+                    wav = silk_to_wav(out)
+                    if wav:
+                        return wav
+                    log("语音 %s 转 WAV 失败（缺 pilk / silkdec），保留 .silk" % local_id)
                 return out
         return None
 
@@ -1649,6 +1915,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="--media 时最多处理多少条媒体消息（默认 50）")
     p.add_argument("--out-dir", metavar="DIR",
                    help="媒体输出目录（默认 ~/Documents/wechatauto_media）")
+    p.add_argument("--voice-to-wav", action="store_true",
+                   help="语音转成 WAV（需 pilk 或 silkdec；否则保留 .silk）")
     p.add_argument("--image-key", help="图片 AES key（16 位 hex 或 16 字符）")
     p.add_argument("--cfg-dword", type=int,
                    help="cfgDword：有它即可派生图片 AES/XOR key（见 extract_keys.py）")
@@ -1779,7 +2047,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def _load_image_seed(ddb: "DecryptedDB", args) -> Dict[str, object]:
-    """取图片密钥种子：``--cfg-dword`` > keys.json 里的 ``__image_seed__``。"""
+    """取图片密钥种子：``--cfg-dword`` 覆盖 keys.json 里的 ``__image_seed__``。"""
     seed: Dict[str, object] = {}
     raw = ddb.keys.get(_IMAGE_SEED_KEY) if hasattr(ddb, "keys") else None
     if raw:
@@ -1794,27 +2062,60 @@ def _load_image_seed(ddb: "DecryptedDB", args) -> Dict[str, object]:
     return seed
 
 
+def _resolve_image_key(media: "MediaReader", args) -> bool:
+    """解析图片 AES key，**每个候选都用真实密文探针验证**。
+
+    优先级与 wechatauto/media.py 的 ``_derive_cfg_key`` 一致：
+
+    1. ``--image-key`` 显式注入；
+    2. ``image_digest`` 前 16 字符（4.2.0.53+：摘要本身就是 ASCII AES key）；
+    3. ``cfgDword`` 派生 ``MD5(str(cfg)+wxid)[:16]``。
+
+    关键：**不能只看有没有值就用**。cfgDword 可能是内存扫描撞到的错误候选
+    （实测就撞过），不验证会把错 key 当成功，解出一堆乱码。这里对每个候选
+    都调 :meth:`MediaReader.validate_key`，用真实 .dat 的首块密文试解并校验
+    JPEG/PNG 头，通过才采用。
+    """
+    if args.image_key:
+        media._image_key = args.image_key
+        if media.validate_key(args.image_key):
+            return True
+        log("--image-key 未通过密文校验，改试其它来源")
+        media._image_key = None
+
+    digest = media.image_digest
+    if digest and re.fullmatch(r"[0-9a-f]{32}", digest):
+        if media.validate_key(digest[:16]):
+            media._image_key = digest[:16]
+            # XOR key 与 AES key 是两把独立的钥匙：cfgDword 可能是内存扫描撞到的
+            # 错误候选（实测就撞过），不能直接拿它的低字节；按 media.py 的
+            # _install_xor_key，优先从缩略图尾部 FF D9 反推。
+            # 必须传一张真实的 .dat 路径：不传会退到 0x88 兜底，XOR 段解不开
+            media._xor_key = media.resolve_xor_key(media.any_dat_path())
+            log("图片 AES key 来自 imageDigest（xor=0x%02x）" % media._xor_key)
+            return True
+
+    cfg = media.cfg_dword
+    if cfg:
+        aes, xor = media.derive_from_cfg(cfg)
+        if media.validate_key(aes):
+            media._image_key = aes
+            media._xor_key = xor
+            log("图片 AES key 由 cfgDword 派生（xor=0x%02x）" % xor)
+            return True
+        log("cfgDword=%d 派生的 key 未通过校验（可能是内存扫描撞到的错误候选）" % cfg)
+    return False
+
+
 def _export_media(reader: MessageReader, usernames: List[str], args) -> int:
     """导出会话里的图片/语音；解不开的逐条说明原因，不中断整批。"""
     seed = _load_image_seed(reader.db, args)
-    media = MediaReader(reader, image_key=args.image_key,
-                        cfg_dword=seed.get("cfg_dword"))
-    # 图片密钥派生：显式 key > cfgDword 派生（含 keys.json 里的种子）
-    if not media._image_key:
-        cfg = media._cfg_dword
-        if cfg:
-            aes, xor = media.derive_from_cfg(cfg)
-            media._image_key, media._xor_key = aes, xor
-            media.persist()
-            log("由 cfgDword 派生图片密钥：xor=0x%02x" % media._xor_key)
-        elif seed.get("image_digest"):
-            # 4.2.0.53+：摘要前 16 字符即 ASCII AES key，无需 cfgDword
-            media._image_key = seed["image_digest"][:16]
-            media.persist()
-            log("由 imageDigest 取得图片 AES key")
-    if not media._image_key:
-        log("未取得图片 AES key：图片将跳过（语音不受影响）。"
-            "请在 Windows 上运行 extract_keys.py --write-cache 重新生成 keys.json")
+    media = MediaReader(reader, image_key=None,
+                        cfg_dword=seed.get("cfg_dword"),
+                        image_digest=seed.get("image_digest"))
+    if not _resolve_image_key(media, args):
+        log("未取得可用的图片 AES key：图片将跳过（语音不受影响）。"
+            "请在 Windows 上重新运行 extract_keys.py --write-cache 生成 keys.json")
     out_dir = args.out_dir or os.path.join(
         os.path.expanduser("~"), "Documents", "wechatauto_media")
     ok_img = ok_voice = skip = 0
@@ -1828,7 +2129,9 @@ def _export_media(reader: MessageReader, usernames: List[str], args) -> int:
                                        out_dir=out_dir)
             elif m["type"] == "语音":
                 st = media.voice_status(u, m["local_id"])
-                out = media.save_voice(u, m["local_id"], out_dir=out_dir) if st["ok"] else None
+                out = (media.save_voice(u, m["local_id"], out_dir=out_dir,
+                                        to_wav=getattr(args, "voice_to_wav", False))
+                       if st["ok"] else None)
                 if not st["ok"]:
                     log("  语音 %s 未落盘（%s）" % (m["local_id"], st["reason"]))
             else:

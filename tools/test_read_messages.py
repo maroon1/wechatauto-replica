@@ -469,6 +469,66 @@ class XmlMediaParsingTests(unittest.TestCase):
         self.assertFalse(rm._jpeg_like(os.urandom(32)))
         self.assertFalse(rm._jpeg_like(b""))
 
+    def test_wxgf_is_recognized_but_needs_conversion(self):
+        """wxgf 通过图片头校验，但它不是 JPEG，必须靠 ffmpeg 转码。"""
+        wxgf = b"wxgf" + b"\x00" * 28
+        self.assertTrue(rm._jpeg_like(wxgf))          # 容器头合法
+        self.assertEqual(wxgf[:3] != b"\xff\xd8\xff", True)  # 但不是 JPEG
+        # 抽 HEVC：容器里没有 NALU 起始码时返回 None
+        self.assertIsNone(rm._extract_hevc(b"wxgf" + b"\x00" * 10))
+        self.assertEqual(rm._extract_hevc(b"wxgf\x00\x00\x00\x01\x40"), b"\x00\x00\x00\x01\x40")
+
+    def test_validate_key_rejects_wrong_key(self):
+        """错 key 解探针必须判否——这是防止"假密钥导出乱码"的最后一道闸。"""
+        media = rm.MediaReader.__new__(rm.MediaReader)
+        media._probe = bytes(range(16))
+        self.assertFalse(media.validate_key("0" * 16))
+
+    def test_strip_silk_header(self):
+        """微信 SILK 多一个 0x02 封装头，解码器只认标准头。"""
+        std = b"#!SILK_V3\x12\x00"
+        self.assertEqual(rm._strip_silk_header(b"\x02" + std), std)
+        self.assertEqual(rm._strip_silk_header(std), std)          # 已是标准头则不动
+        self.assertEqual(rm._strip_silk_header(b"other"), b"other")
+
+    def test_silk_to_wav_roundtrip(self):
+        """pilk 可用时，微信 .silk 应能转成有效 WAV（16bit 单声道 24kHz）。"""
+        try:
+            import pilk  # noqa: F401
+        except ImportError:
+            self.skipTest("未安装 pilk")
+        import struct
+        import tempfile
+        import wave
+        import math
+        import struct
+        fd, pcm = tempfile.mkstemp(suffix=".pcm")
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(pcm) and os.remove(pcm))
+        # 0.1s 的 440Hz 正弦波（24000Hz 16bit 单声道）
+        with open(pcm, "wb") as f:
+            for i in range(2400):
+                f.write(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / 24000))))
+        fd, silk = tempfile.mkstemp(suffix=".silk")
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(silk) and os.remove(silk))
+        pilk.encode(pcm, silk, 24000)
+        # 模拟微信的封装头
+        data = open(silk, "rb").read()
+        with open(silk, "wb") as f:
+            f.write(b"\x02" + data)
+        wav = silk[:-5] + ".wav"
+        self.addCleanup(lambda: os.path.exists(wav) and os.remove(wav))
+        out = rm.silk_to_wav(silk, wav)
+        self.assertEqual(out, wav)
+        w = wave.open(wav)
+        try:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()),
+                             (1, 2, 24000))
+            self.assertGreater(w.getnframes(), 0)
+        finally:
+            w.close()
+
     def test_load_image_seed_prefers_cli(self):
         class Args:
             cfg_dword = 99
