@@ -33,3 +33,5 @@ memory/
 
 # runtime scratch
 tmp_sns_mapping/
+
+keys.json

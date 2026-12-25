@@ -79,6 +79,8 @@ CFG_WXID_OFF = 0x48                               # wxId std::string
 CFG_CIPHER_OFF = 0x2B8                            # dbKey 密文 std::string（老链）
 CFG_SINGLETON_RVA = 0xbcfbce8                     # 4.2.1.11: 全局单例槽 RVA（版本敏感，静态重采）
 CFG_SING_OFF = 0x068                              # 4.2.1.11: cfg 对象在单例内的偏移
+MGR_SINGLETON_RVA = 0xBB6B788                     # 4.2.0.53: 管理器单例槽 RVA（图片密钥种子链）
+CFG_DWORD_OFF = 0x40                              # cfgDword：图片 AES/XOR 密钥派生源
 
 TAG = "[extract_keys]"
 
@@ -598,6 +600,82 @@ def _locate_cfg(pm: ProcessMemory, dll_base: int, image: bytes) -> int:
     return 0
 
 
+def extract_image_key_seed(pm: ProcessMemory) -> Optional[Tuple[int, Optional[str]]]:
+    """被动只读提取图片密钥派生种子 ``(cfgDword, imageDigestHex32|None)``。
+
+    与 wechatauto/db.py 的 ``extract_image_key_seed`` 同源，按版本依次尝试：
+
+        1. 4.2.0.53 管理器链：``mgr = *(dll + MGR_SINGLETON_RVA)`` →
+           ``account = *(mgr + 0x68)`` → ``cfgDword = *(account + CFG_DWORD_OFF)``，
+           摘要 = ``*(account + CFG_CIPHER_OFF)`` 的掩码串 XOR weixin.dll 里的
+           movabs 材料；
+        2. 4.2.1.11 单例链：``*(dll + CFG_SINGLETON_RVA)`` →
+           ``[singleton + CFG_SING_OFF]`` → cfg，再取同两处字段；
+        3. 老版本回退：global_config 地标链（``_locate_cfg``）。
+
+    ``cfgDword`` 用于派生图片 AES/XOR 密钥，拿到后图片可**离线**解密，
+    不必再扫进程内存。全程 ReadProcessMemory 只读。
+    """
+    mod = find_weixin_module(pm.pid)
+    if not mod:
+        return None
+    dll_base, mod_size, dll_path = mod
+    if not dll_base:
+        return None
+    xor_mat: Optional[bytes] = None
+    try:
+        with open(dll_path, "rb") as f:
+            xor_mat = _extract_movabs_xor_key(f.read())
+    except OSError:
+        xor_mat = None
+
+    def _digest_from(cfg: int) -> Optional[str]:
+        """cfg+CFG_CIPHER_OFF 是被 movabs 材料异或过的 MD5hex32 文本。"""
+        sb = pm.read(cfg + CFG_CIPHER_OFF, 48)
+        if not sb:
+            return None
+        sptr = struct.unpack_from("<Q", sb, 0)[0]
+        slen = struct.unpack_from("<Q", sb, 16)[0]
+        if not (sptr and 0 < slen <= 256):
+            return None
+        masked = pm.read(sptr, min(slen, 64))
+        if not (masked and xor_mat):
+            return None
+        text = bytes(b ^ xor_mat[i % 32] for i, b in enumerate(masked)
+                     ).decode("ascii", "replace")
+        return text if re.fullmatch(r"[0-9a-f]{32}", text) else None
+
+    # ── 链 1：4.2.0.53 管理器单例 ──
+    mgr = pm.read_u64(dll_base + MGR_SINGLETON_RVA)
+    if mgr and 0x10000 < mgr < 0x7FFFFFFFFFFF:
+        account = pm.read_u64(mgr + 0x68)
+        if account and 0x10000 < account < 0x7FFFFFFFFFFF:
+            n_val = pm.read_u64(account + CFG_DWORD_OFF)
+            if n_val is not None and 0 < n_val < 0xFFFFFFFF:
+                return n_val, _digest_from(account)
+
+    # ── 链 2：4.2.1.11 全局单例 ──
+    sg_buf = pm.read(dll_base + CFG_SINGLETON_RVA, 8)
+    if sg_buf:
+        singleton = struct.unpack_from("<Q", sg_buf)[0]
+        if 0x10000 < singleton < 0x7FFFFFFFFFFF:
+            cfg_ptr_buf = pm.read(singleton + CFG_SING_OFF, 8)
+            if cfg_ptr_buf:
+                cfg = struct.unpack_from("<Q", cfg_ptr_buf)[0]
+                if 0x10000 < cfg < 0x7FFFFFFFFFFF:
+                    n_val = pm.read_u64(cfg + CFG_DWORD_OFF)
+                    if n_val is not None and 0 < n_val < 0xFFFFFFFF:
+                        return n_val, _digest_from(cfg)
+
+    # ── 链 3：老版本 global_config 地标链 ──
+    cfg = _locate_cfg(pm, dll_base, pm.read_module(dll_base, mod_size))
+    if cfg:
+        n_val = pm.read_u64(cfg + CFG_DWORD_OFF)
+        if n_val is not None and 0 < n_val < 0xFFFFFFFF:
+            return n_val, _digest_from(cfg)
+    return None
+
+
 def extract_master_key_candidates(pm: ProcessMemory) -> Tuple[str, List[str]]:
     """从 Weixin.exe 进程提取 (wxId, [候选主密钥 hex, ...])。
 
@@ -905,8 +983,14 @@ def _write_json(path: str, data: dict) -> bool:
 def extract_keys(db_dir: Optional[str], account: Optional[str],
                  pids: Optional[List[int]]) -> Tuple[Dict[str, Dict[str, bytes]],
                                                      Dict[str, List[Tuple[str, str]]],
-                                                     List[str]]:
-    """执行完整提取，返回 ({账号: {rel: key}}, {账号: [(rel, path)]}, 日志行)。"""
+                                                     List[str],
+                                                     Dict[str, Tuple[int, Optional[str]]]]:
+    """执行完整提取。
+
+    返回 ``({账号: {rel: key}}, {账号: [(rel, path)]}, 日志行, 图片密钥种子)``。
+    图片密钥种子为 ``{"*": (cfgDword, imageDigestHex32|None)}``（单例，与账号无关），
+    拿不到时为空 dict——它只影响图片解密，不影响数据库密钥结果。
+    """
     notes: List[str] = []
     root = db_dir or auto_detect_db_dir()
     if not root:
@@ -939,6 +1023,9 @@ def extract_keys(db_dir: Optional[str], account: Optional[str],
     # 主路径：Config.Cipher 内存扫描 → 逐账号 HMAC 校验
     cands: Set[Tuple[bytes, Optional[bytes]]] = set()
     seen: Set[bytes] = set()
+    # 图片密钥种子（cfgDword / imageDigest）：与数据库密钥同一趟扫描顺带提取，
+    # 拿到后 read_messages.py 可离线派生图片 AES/XOR key，无需再碰进程内存。
+    img_seeds: Dict[str, Tuple[int, Optional[str]]] = {}
     for pid in weixin_pids:
         try:
             pm = ProcessMemory(pid)
@@ -948,6 +1035,16 @@ def extract_keys(db_dir: Optional[str], account: Optional[str],
             continue
         with pm:
             cands |= collect_cipher_candidates(pm, seen)
+            if not img_seeds:
+                try:
+                    seed = extract_image_key_seed(pm)
+                except Exception as e:  # noqa: BLE001 — 种子失败不影响数据库密钥
+                    notes.append("PID %d: 图片密钥种子提取失败（%r）" % (pid, e))
+                    seed = None
+                if seed:
+                    img_seeds["*"] = seed
+                    notes.append("图片密钥种子 cfgDword=%d%s"
+                                 % (seed[0], "（含 imageDigest）" if seed[1] else ""))
     notes.append("Config.Cipher 候选密钥数: %d" % len(cands))
 
     results: Dict[str, Dict[str, bytes]] = {}
@@ -996,7 +1093,7 @@ def extract_keys(db_dir: Optional[str], account: Optional[str],
     for acct, files in targets.items():
         if acct not in keyed:
             _print_keys(acct, files, results[acct])
-    return results, targets, notes
+    return results, targets, notes, img_seeds
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -1021,7 +1118,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         log("本脚本仅支持 Windows（需要读取 Weixin.exe 进程内存）")
         return 2
     try:
-        results, targets, notes = extract_keys(args.db_dir, args.account, args.pid)
+        results, targets, notes, img_seeds = extract_keys(
+            args.db_dir, args.account, args.pid)
     except RuntimeError as e:
         log(str(e))
         return 2
@@ -1033,15 +1131,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     total_db = sum(len(f) for f in targets.values())
     log("合计: %d/%d 个库拿到可用密钥" % (total_ok, total_db))
 
+    def _payload(account: str, keys: Dict[str, bytes]) -> dict:
+        """单账号 keys.json 内容：库密钥 + 图片密钥种子（同一份文件，便于搬运）。"""
+        out = {r: k.hex() for r, k in keys.items()}
+        seed = img_seeds.get("*")
+        if seed:
+            out["__image_seed__"] = {"cfg_dword": seed[0], "image_digest": seed[1]}
+        return out
+
     if args.out and results:
-        _write_json(args.out, {a: {r: k.hex() for r, k in ks.items()}
-                               for a, ks in results.items()})
+        _write_json(args.out, {a: _payload(a, ks) for a, ks in results.items()})
     if args.write_cache:
         for acct, keys in results.items():
             if not keys:
                 continue
             path = os.path.join(tempfile.gettempdir(), "wechatauto_db", acct, "keys.json")
-            _write_json(path, {r: k.hex() for r, k in keys.items()})
+            _write_json(path, _payload(acct, keys))
+    if img_seeds.get("*"):
+        cfg, digest = img_seeds["*"]
+        log("图片密钥：cfg_dword=%d image_digest=%s" % (cfg, digest or "(无)"))
+        log("  read_messages.py 解图片时加 --cfg-dword %d 即可" % cfg)
     return 0 if total_ok else 2
 
 
